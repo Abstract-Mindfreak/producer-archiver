@@ -268,7 +268,7 @@ class ProducerArchiver {
     let newItems = 0;
 
     while (true) {
-      const url = `${BASE_URL}/__api/auth-user/tracks?limit=${PAGE_SIZE}&offset=${offset}&filter=my-songs`;
+      const url = `${BASE_URL}/__api/clips/auth-user?limit=${PAGE_SIZE}&offset=${offset}&filter=generations&include_disliked=false`;
       const response = await this.get(url);
 
       if (response.status === 401 || response.status === 403) {
@@ -280,7 +280,11 @@ class ProducerArchiver {
         break;
       }
 
-      const tracks = this.parseResponse(response);
+      const data = this.parseResponse(response);
+      // New API returns {clips: [...]}, handle both formats
+      const tracks = data?.clips ?? (Array.isArray(data) ? data : null);
+      const dataType = data ? (data.clips ? 'object-with-clips' : (Array.isArray(data) ? 'array' : typeof data)) : 'null';
+      console.log(`\n[DEBUG] Response type: ${dataType}, tracks count: ${tracks?.length ?? 0}`);
       if (!Array.isArray(tracks) || tracks.length === 0) break;
 
       for (const track of tracks) {
@@ -512,6 +516,15 @@ async function main() {
     try { await popup.waitForLoadState('networkidle', { timeout: 30000 }); } catch { /* ignore */ }
   });
   const page = await context.newPage();
+  
+  // Capture browser console logs for debugging
+  page.on('console', msg => {
+    const text = msg.text();
+    if (text.includes('[TokenExtraction]')) {
+      console.log(`[Browser] ${text}`);
+    }
+  });
+  
   console.log('Loading producer.ai...');
   await page.goto(BASE_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
   try { await page.waitForLoadState('networkidle', { timeout: 20000 }); } catch { /* ignore */ }
@@ -537,57 +550,101 @@ async function main() {
     await context.storageState({ path: AUTH_STATE });
     try { await fs.unlink(LOGIN_READY_FILE); } catch { /* ignore */ }
     console.log(`Session saved to ${AUTH_STATE}`);
+    // Wait for cookies to be fully written
+    await page.waitForTimeout(2000);
   }
 
   // Reload so the page JS fully hydrates the session from cookies/localStorage.
   console.log('Reloading page to activate session...');
+  await page.waitForTimeout(1000); // Brief pause before reload
   await page.reload({ waitUntil: 'domcontentloaded', timeout: 60000 });
   try { await page.waitForLoadState('networkidle', { timeout: 20000 }); } catch { /* ignore */ }
 
-  // Extract the Bearer token from localStorage or chunked cookies.
-  let accessToken = await page.evaluate(() => {
-    // 1. Check cookies (Producer.ai uses sb-api-auth-token.0, sb-api-auth-token.1...)
-    let rawCookieVal = "";
+  // Extract the Bearer token using Playwright cookies API (more reliable than document.cookie)
+  let accessToken = null;
+  try {
+    const cookies = await context.cookies('https://www.producer.ai');
+    console.log(`[TokenExtraction] Found ${cookies.length} cookies for producer.ai`);
+    
+    // Find auth-token cookies and combine them
+    let rawCookieVal = '';
     for (let i = 0; i < 5; i++) {
-      const match = document.cookie.match(new RegExp(`sb-[a-z0-9]+-auth-token\\.${i}=([^;]+)`));
-      if (match) {
-        rawCookieVal += match[1];
+      const cookieName = cookies.find(c => c.name === `sb-api-auth-token.${i}` || c.name === `sb-sb-auth-token.${i}`);
+      if (cookieName) {
+        console.log(`[TokenExtraction] Found cookie: ${cookieName.name}, length: ${cookieName.value.length}`);
+        rawCookieVal += cookieName.value;
       }
     }
-    if (rawCookieVal.startsWith("base64-")) {
-      try {
-        const jsonStr = atob(rawCookieVal.substring(7));
-        const val = JSON.parse(jsonStr);
-        if (val?.access_token) return val.access_token;
-        if (val?.session?.access_token) return val.session.access_token;
-      } catch (e) {
-        console.error("Failed parsing cookie token", e);
+    
+    console.log(`[TokenExtraction] Combined raw value length: ${rawCookieVal.length}, startsWith base64: ${rawCookieVal.startsWith('base64-')}`);
+    
+    if (rawCookieVal.startsWith('base64-')) {
+      // Cookie values may be URL-encoded, decode before base64
+      let base64Part = rawCookieVal.substring(7);
+      try { base64Part = decodeURIComponent(base64Part); } catch { /* not URL-encoded */ }
+      
+      // Replace URL-safe base64 chars with standard base64
+      base64Part = base64Part.replace(/-/g, '+').replace(/_/g, '/');
+      
+      // Add padding if needed
+      while (base64Part.length % 4) base64Part += '=';
+      
+      const jsonStr = Buffer.from(base64Part, 'base64').toString('utf8');
+      console.log(`[TokenExtraction] Decoded JSON length: ${jsonStr.length}`);
+      const val = JSON.parse(jsonStr);
+      console.log('[TokenExtraction] Parsed JSON keys:', Object.keys(val));
+      
+      if (val?.access_token) {
+        console.log('[TokenExtraction] Found access_token!');
+        accessToken = val.access_token;
+      } else if (val?.session?.access_token) {
+        console.log('[TokenExtraction] Found session.access_token!');
+        accessToken = val.session.access_token;
       }
     }
-
-    // 2. Fallback to localStorage
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (key && key.includes('auth-token')) {
-        try {
-          const val = JSON.parse(localStorage.getItem(key));
-          if (val?.access_token) return val.access_token;
-          if (val?.session?.access_token) return val.session.access_token;
-        } catch { /* ignore */ }
+  } catch (e) {
+    console.error('[TokenExtraction] Error extracting from cookies:', e.message);
+  }
+  
+  // Fallback to localStorage if cookie extraction failed
+  if (!accessToken) {
+    console.log('[TokenExtraction] Trying localStorage fallback...');
+    accessToken = await page.evaluate(() => {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && key.includes('auth-token')) {
+          try {
+            const val = JSON.parse(localStorage.getItem(key));
+            if (val?.access_token) return val.access_token;
+            if (val?.session?.access_token) return val.session.access_token;
+          } catch { /* ignore */ }
+        }
       }
-    }
-    return null;
-  });
+      return null;
+    });
+  }
 
   if (!accessToken) {
     const lsKeys = await page.evaluate(() => Object.keys(localStorage));
-    console.log('Could not find access token. Cookie may be invalid. LocalStorage Keys:', lsKeys.join(', '));
+    const allCookies = await page.evaluate(() => document.cookie);
+    console.log('Could not find access token. Debug info:');
+    console.log('  LocalStorage Keys:', lsKeys.join(', '));
+    console.log('  All Cookies (first 200 chars):', allCookies.substring(0, 200));
+    console.log('  Looking for sb-*-auth-token cookies...');
+    // Try to show any auth-related cookies
+    const authCookies = await page.evaluate(() => {
+      return document.cookie.split(';')
+        .map(c => c.trim())
+        .filter(c => c.includes('auth') || c.includes('token') || c.includes('sb-'))
+        .map(c => c.split('=')[0]); // just names
+    });
+    console.log('  Auth-related cookie names:', authCookies.join(', '));
   } else {
     console.log('Got access token successfully.');
   }
 
   // Session check — try cookie-based auth first, then Bearer token.
-  const checkUrl = `${BASE_URL}/__api/auth-user/tracks?limit=1&offset=0&filter=my-songs`;
+  const checkUrl = `${BASE_URL}/__api/clips/auth-user?limit=1&offset=0&filter=generations&include_disliked=false`;
   
   // Try 1: Cookie-based auth (credentials: include)
   let testResult = await page.evaluate(async (url) => {
@@ -615,32 +672,42 @@ async function main() {
     await page.reload({ waitUntil: 'domcontentloaded', timeout: 60000 });
     try { await page.waitForLoadState('networkidle', { timeout: 20000 }); } catch { /* ignore */ }
 
-    // Re-extract access token after second reload
-    const freshToken = await page.evaluate(() => {
-      let rawCookieVal = "";
+    // Re-extract access token after second reload using context.cookies()
+    let freshToken = null;
+    try {
+      const cookies = await context.cookies('https://www.producer.ai');
+      let rawCookieVal = '';
       for (let i = 0; i < 5; i++) {
-        const match = document.cookie.match(new RegExp(`sb-[a-z0-9]+-auth-token\\.${i}=([^;]+)`));
-        if (match) rawCookieVal += match[1];
+        const cookieName = cookies.find(c => c.name === `sb-api-auth-token.${i}` || c.name === `sb-sb-auth-token.${i}`);
+        if (cookieName) rawCookieVal += cookieName.value;
       }
-      if (rawCookieVal.startsWith("base64-")) {
-        try {
-          const val = JSON.parse(atob(rawCookieVal.substring(7)));
-          if (val?.access_token) return val.access_token;
-          if (val?.session?.access_token) return val.session.access_token;
-        } catch { /* ignore */ }
+      if (rawCookieVal.startsWith('base64-')) {
+        let base64Part = rawCookieVal.substring(7);
+        try { base64Part = decodeURIComponent(base64Part); } catch { }
+        base64Part = base64Part.replace(/-/g, '+').replace(/_/g, '/');
+        while (base64Part.length % 4) base64Part += '=';
+        const val = JSON.parse(Buffer.from(base64Part, 'base64').toString('utf8'));
+        if (val?.access_token) freshToken = val.access_token;
+        else if (val?.session?.access_token) freshToken = val.session.access_token;
       }
-      for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i);
-        if (key && key.includes('auth-token')) {
-          try {
-            const val = JSON.parse(localStorage.getItem(key));
-            if (val?.access_token) return val.access_token;
-            if (val?.session?.access_token) return val.session.access_token;
-          } catch { /* ignore */ }
+    } catch { /* ignore */ }
+    
+    // Fallback to localStorage
+    if (!freshToken) {
+      freshToken = await page.evaluate(() => {
+        for (let i = 0; i < localStorage.length; i++) {
+          const key = localStorage.key(i);
+          if (key && key.includes('auth-token')) {
+            try {
+              const val = JSON.parse(localStorage.getItem(key));
+              if (val?.access_token) return val.access_token;
+              if (val?.session?.access_token) return val.session.access_token;
+            } catch { }
+          }
         }
-      }
-      return null;
-    });
+        return null;
+      });
+    }
 
     if (freshToken && freshToken !== accessToken) {
       console.log('Got a fresh access token after reload.');

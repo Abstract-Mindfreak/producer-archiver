@@ -37,10 +37,12 @@ The archiver is a standalone Node.js script using **Playwright** to automate a r
 Producer.ai uses **Supabase Auth** with chunked cookies.
 
 ### Cookie Structure
-Session tokens are split across multiple cookies:
-- `sb-api-auth-token.0` — first chunk (starts with `base64-`)
-- `sb-api-auth-token.1` — continuation chunk
+Session tokens are split across multiple cookies. Cookie names vary by account:
+- `sb-api-auth-token.0` / `sb-api-auth-token.1` — standard pattern
+- `sb-sb-auth-token.0` / `sb-sb-auth-token.1` — alternative pattern (some accounts)
 - Domain: `www.producer.ai`
+
+> **Note**: Cookie prefix varies. The archiver matches any cookie matching `sb-*auth-token.N` pattern.
 
 ### Token Extraction
 ```
@@ -69,9 +71,11 @@ The `access_token` is a JWT Bearer token used in `Authorization: Bearer <token>`
 
 ### Track Listing (Harvest)
 ```
-GET /__api/auth-user/tracks?limit=100&offset={n}&filter=my-songs
+GET /__api/clips/auth-user?limit=100&offset={n}&filter=generations&include_disliked=false
 Authorization: Bearer <access_token>
 ```
+
+**Note:** Endpoint changed from `/__api/auth-user/tracks` to `/__api/clips/auth-user` with `filter=generations` parameter.
 Returns an array of track objects. Paginate by incrementing `offset` by `limit` until an empty array is returned.
 
 ### Generation Metadata
